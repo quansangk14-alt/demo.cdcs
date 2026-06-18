@@ -44,11 +44,7 @@ Technique ID:
 Technique Name:
 {name}
 
-Attack Stages:
-{tactic_text}
-
-Description:
-{description[:1200]}
+Tactic: {tactic_text}
 """
     try:
         response = embeddings(

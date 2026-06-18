@@ -6,27 +6,15 @@ import numpy as np
 DB_FILE = r"D:\DOAN\database\attack.db"
 
 
-# =========================
-# COSINE SIMILARITY
-# =========================
 def cosine_similarity(a, b):
-
     a = np.array(a)
     b = np.array(b)
 
-    denominator = (
+    return np.dot(a, b) / (
         np.linalg.norm(a) * np.linalg.norm(b)
     )
 
-    if denominator == 0:
-        return 0
 
-    return np.dot(a, b) / denominator
-
-
-# =========================
-# EMBEDDING
-# =========================
 def get_embedding(text):
 
     response = ollama.embed(
@@ -37,13 +25,7 @@ def get_embedding(text):
     return response.embeddings[0]
 
 
-# =========================
-# CHUNKING
-# =========================
-def chunk_text(
-        text,
-        chunk_size=1500,
-        overlap=300):
+def chunk_text(text, chunk_size=4000, overlap=500):
 
     chunks = []
 
@@ -55,17 +37,14 @@ def chunk_text(
 
         chunks.append(text[start:end])
 
-        start += chunk_size - overlap
+        start += (chunk_size - overlap)
 
     return chunks
 
 
-# =========================
-# MAIN RETRIEVER
-# =========================
 def retrieve_context(report, top_k=10):
 
-    print("\n[+] USING RETRIEVER V7")
+    print("\n[+] USING RETRIEVER V8")
 
     chunks = chunk_text(report)
 
@@ -85,68 +64,59 @@ def retrieve_context(report, top_k=10):
     ON te.technique_id = t.technique_id
     """)
 
-    techniques = cursor.fetchall()
+    rows = cursor.fetchall()
+
+    techniques = []
+
+    for row in rows:
+
+        techniques.append({
+            "tid": row[0],
+            "name": row[1],
+            "desc": row[2] or "",
+            "vector": json.loads(row[3])
+        })
+
+    conn.close()
 
     all_scores = {}
 
-    # =========================
-    # PROCESS EACH CHUNK
-    # =========================
     for i, chunk in enumerate(chunks):
 
         print(f"[+] Processing chunk {i+1}/{len(chunks)}")
 
         report_vector = get_embedding(chunk)
 
-        for row in techniques:
-
-            technique_id = row[0]
-            name = row[1]
-            description = row[2] or ""
-
-            vector = json.loads(row[3])
+        for tech in techniques:
 
             score = cosine_similarity(
                 report_vector,
-                vector
+                tech["vector"]
             )
 
-            if technique_id not in all_scores:
+            tid = tech["tid"]
 
-                all_scores[technique_id] = {
-                    "name": name,
-                    "description": description,
+            if tid not in all_scores:
+
+                all_scores[tid] = {
+                    "name": tech["name"],
+                    "desc": tech["desc"],
                     "scores": []
                 }
 
-            all_scores[technique_id]["scores"].append(score)
+            all_scores[tid]["scores"].append(score)
 
-    conn.close()
-
-    # =========================
-    # AGGREGATE SCORES
-    # =========================
     final_scores = []
 
     for tid, data in all_scores.items():
 
-        scores = sorted(
-            data["scores"],
-            reverse=True
-        )
-
-        top3_scores = scores[:3]
-
-        final_score = (
-            sum(top3_scores)
-            / len(top3_scores)
-        )
+        best_score = max(data["scores"])
 
         final_scores.append((
-            final_score,
+            best_score,
             tid,
             data["name"],
-            data["description"]
+            data["desc"]
         ))
 
     final_scores.sort(
@@ -156,12 +126,9 @@ def retrieve_context(report, top_k=10):
 
     top_results = final_scores[:top_k]
 
-    # =========================
-    # OUTPUT
-    # =========================
     print("\n===== TOP RETRIEVED TECHNIQUES =====")
 
-    for rank, (score, tid, name, desc) in enumerate(top_results, 1):
+    for rank, (score, tid, name, _) in enumerate(top_results, 1):
 
         print(
             f"{rank}. {tid} | {name} | {score:.4f}"

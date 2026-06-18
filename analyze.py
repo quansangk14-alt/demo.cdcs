@@ -1,90 +1,194 @@
 import sqlite3
 import re
 from ollama import chat
+
+from false_positive_filter import filter_false_positives
+from ttp_extractor import extract_ttps
 from retrieve_context_v6 import retrieve_context
 from pdf_reader import extract_pdf_text
+from ioc_extractor import extract_iocs
+from risk_scoring import calculate_risk
+from report_generator import save_report
+
 
 DB_FILE = r"D:\DOAN\database\attack.db"
 
+
 def get_technique_details(tid):
-    """Truy vấn tên kỹ thuật chuẩn từ database để đảm bảo 100% chính xác."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT name FROM techniques WHERE technique_id = ?", (tid,))
+
+    cursor.execute(
+        "SELECT name FROM techniques WHERE technique_id = ?",
+        (tid,)
+    )
+
     result = cursor.fetchone()
     conn.close()
-    return result[0] if result else "Tên kỹ thuật không xác định"
 
-def process_analysis():
+    return result[0] if result else "Unknown"
 
-    pdf_path = input("PDF Path: ")
 
-    report = extract_pdf_text(pdf_path)
+def get_tactics(tid):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
 
-    print("\n[+] Retrieving context and mapping...")
+    cursor.execute(
+        """
+        SELECT tactic_name
+        FROM tactics
+        WHERE technique_id = ?
+        """,
+        (tid,)
+    )
 
-    top_results = retrieve_context(report)
+    results = cursor.fetchall()
+    conn.close()
 
-    # lấy top 10
-    filtered = top_results[:10]
+    return [row[0] for row in results]
 
-    context_str = ""
 
-    for item in filtered:
+def print_iocs(iocs):
+    print("\n===== IOC EXTRACTION =====")
 
-        score = item[0]
-        tid = item[1]
-        name = item[2]
-        desc = item[3]
+    for key, values in iocs.items():
+        print(f"\n{key.upper()}")
 
-        context_str += f"""
+        if values:
+            for item in values:
+                print("-", item)
+        else:
+            print("None")
+
+
+def build_candidate_text(top_results):
+    candidate_text = ""
+
+    for score, tid, name, desc in top_results:
+        candidate_text += f"""
 Technique ID: {tid}
-Name: {name}
-Description:
-{desc[:500]}
-
+Technique Name: {name}
 """
 
+    return candidate_text
+
+
+def build_candidate_techniques(top_results):
+    candidate_techniques = []
+
+    for score, tid, name, desc in top_results:
+        candidate_techniques.append({
+            "id": tid,
+            "name": name,
+            "score": round(float(score), 4),
+            "tactics": get_tactics(tid)
+        })
+
+    return candidate_techniques
+
+
+def enrich_output_with_tactics(final_output):
+    found_tids = re.findall(
+        r'T\d{4}(?:\.\d{3})?',
+        final_output
+    )
+
+    mapped_techniques = []
+
+    for tid in sorted(set(found_tids)):
+        technique_name = get_technique_details(tid)
+        tactics = get_tactics(tid)
+
+        tactic_text = "\n".join([f"- {t}" for t in tactics])
+        if not tactic_text:
+            tactic_text = "- Unknown"
+
+        replacement = f"""
+Technique ID: {tid}
+Technique Name: {technique_name}
+
+Tactics:
+{tactic_text}
+"""
+
+        final_output = final_output.replace(
+            f"Technique ID: {tid}",
+            replacement
+        )
+
+        mapped_techniques.append({
+            "id": tid,
+            "name": technique_name,
+            "tactics": tactics
+        })
+
+    return final_output, mapped_techniques
+
+
+def process_analysis():
+    pdf_path = input("PDF Path: ")
+
+    # 1. Read PDF
+    report = extract_pdf_text(pdf_path)
+
+    # 2. IOC Extraction
+    iocs = extract_iocs(report)
+    print_iocs(iocs)
+
+    # 3. TTP Extraction
+    ttps = extract_ttps(report)
+
+    print("\n===== TTP EXTRACTION =====")
+    print(ttps)
+
+    # 4. Retrieve candidate ATT&CK techniques from extracted TTPs
+    print("\n[+] Retrieving context and mapping...")
+    top_results = retrieve_context(ttps)
+
+    # 5. Prepare candidate techniques
+    candidate_text = build_candidate_text(top_results)
+    candidate_techniques = build_candidate_techniques(top_results)
+
     prompt = f"""
-You are an experienced Cyber Threat Intelligence Analyst.
+You are a MITRE ATT&CK analyst.
 
-Candidate ATT&CK Techniques:
+Candidate ATT&CK techniques:
 
-{context_str}
+{candidate_text}
 
 CTI Report:
 
-{report[:4000]}
+{report[:12000]}
+
+Extracted TTPs:
+
+{ttps}
 
 Rules:
 
-1. Use ONLY techniques listed above.
-2. Never invent new ATT&CK IDs.
-3. Include a technique only if evidence exists in the report.
-4. Ignore unsupported techniques.
-5. Return at most 10 ATT&CK techniques.
-6. Confidence must be a number from 0.0 to 1.0.
+1. Use ONLY candidate techniques.
+2. Evidence MUST be copied from the CTI report.
+3. If the report does not explicitly support a technique, exclude it.
+4. Never infer.
+5. Never explain similarities.
+6. Never write:
+   - might
+   - may
+   - could
+   - similar
+   - indirectly related
+   - implied
+7. If evidence is absent, do not output the technique.
+8. Do not output Low confidence techniques.
+9. Output ONLY this format:
 
-Output Format:
-
-### IOC Extraction
-
-IP Addresses:
-Domains:
-URLs:
-File Names:
-Hashes:
-
-### Behaviors
-
-### ATT&CK Mapping
-
-TID:
+Technique ID:
+Technique Name:
 Evidence:
 Confidence:
-
 """
 
+    # 6. Ask local LLM
     response = chat(
         model="qwen2.5:7b",
         messages=[
@@ -97,26 +201,46 @@ Confidence:
 
     content = response["message"]["content"]
 
-    found_tids = re.findall(
-        r'T\d{{4}}(?:\.\d{{3}})?',
-        content
+    # 7. Filter false positives
+    filtered_output = filter_false_positives(content)
+
+    # 8. Add official technique name and tactics
+    final_output, mapped_techniques = enrich_output_with_tactics(
+        filtered_output
     )
 
-    final_output = content
+    # 9. Risk calculation
+    risk = calculate_risk(final_output)
 
-    for tid in set(found_tids):
+    # 10. Save report.json
+    report_data = {
+        "source_file": pdf_path,
+        "ioc": iocs,
+        "ttps": ttps,
+        "candidate_techniques": candidate_techniques,
+        "mapped_techniques": mapped_techniques,
+        "risk": risk,
+        "summary": final_output
+    }
 
-        real_name = get_technique_details(tid)
+    save_report(report_data)
 
-        final_output = final_output.replace(
-            f"TID: {tid}",
-            f"TID: {tid} - {real_name}"
-        )
+    # 11. Print final result
+    print("\n" + "=" * 50)
+    print("FINAL MAPPED RESULT")
+    print("=" * 50)
+
+    if final_output.strip():
+        print(final_output)
+    else:
+        print("No validated ATT&CK techniques found.")
 
     print("\n" + "=" * 50)
-    print("FINAL MAPPED RESULT (VALIDATED)")
+    print("RISK ASSESSMENT")
     print("=" * 50)
-    print(final_output)
+    print(f"Risk Score : {risk['score']}")
+    print(f"Severity   : {risk['severity']}")
+
 
 if __name__ == "__main__":
     process_analysis()
