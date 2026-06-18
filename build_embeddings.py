@@ -47,8 +47,8 @@ Technique Name:
 Attack Stages:
 {tactic_text}
 
-Cybersecurity Description:
-{description}
+Description:
+{description[:1200]}
 """
     try:
         response = embeddings(

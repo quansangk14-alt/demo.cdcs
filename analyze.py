@@ -16,65 +16,106 @@ def get_technique_details(tid):
     return result[0] if result else "Tên kỹ thuật không xác định"
 
 def process_analysis():
+
     pdf_path = input("PDF Path: ")
+
     report = extract_pdf_text(pdf_path)
-    
+
     print("\n[+] Retrieving context and mapping...")
+
     top_results = retrieve_context(report)
-    filtered = [item for item in top_results if float(item[0]) > 0.75]
-    context_str = "\n".join([f"- ID: {item[1]} | Name: {item[2]}" for item in filtered])
+
+    # lấy top 10
+    filtered = top_results[:10]
+
+    context_str = ""
+
+    for item in filtered:
+
+        score = item[0]
+        tid = item[1]
+        name = item[2]
+        desc = item[3]
+
+        context_str += f"""
+Technique ID: {tid}
+Name: {name}
+Description:
+{desc[:500]}
+
+"""
 
     prompt = f"""
-You are a Cyber Threat Intelligence Analyst.
+You are an experienced Cyber Threat Intelligence Analyst.
 
-Use ONLY the ATT&CK techniques below.
+Candidate ATT&CK Techniques:
 
-ATT&CK Candidate Techniques:
 {context_str}
 
 CTI Report:
-{report[:8000]}
 
-Tasks:
+{report[:4000]}
 
-1. Extract IOCs:
-- IP addresses
-- Domains
-- URLs
-- File names
-- Hashes
+Rules:
 
-2. Identify attacker behaviors described in the report.
+1. Use ONLY techniques listed above.
+2. Never invent new ATT&CK IDs.
+3. Include a technique only if evidence exists in the report.
+4. Ignore unsupported techniques.
+5. Return at most 10 ATT&CK techniques.
+6. Confidence must be a number from 0.0 to 1.0.
 
-3. ATT&CK Mapping Rules:
-- ONLY use techniques from the candidate list.
-- Do NOT invent new TIDs.
-- Include a technique only if evidence exists.
-- Format exactly:
+Output Format:
 
-TID: Txxxx
-Evidence: ...
+### IOC Extraction
 
-4. Confidence:
-High / Medium / Low
+IP Addresses:
+Domains:
+URLs:
+File Names:
+Hashes:
 
-Return concise results.
+### Behaviors
+
+### ATT&CK Mapping
+
+TID:
+Evidence:
+Confidence:
+
 """
-    response = chat(model="qwen2.5:3b", messages=[{"role": "user", "content": prompt}])
+
+    response = chat(
+        model="qwen2.5:7b",
+        messages=[
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ]
+    )
+
     content = response["message"]["content"]
-    
-    # Tự động tìm TID và điền tên chuẩn
-    found_tids = re.findall(r'T\d{4}(?:\.\d{3})?', content)
+
+    found_tids = re.findall(
+        r'T\d{{4}}(?:\.\d{{3}})?',
+        content
+    )
+
     final_output = content
-    
+
     for tid in set(found_tids):
+
         real_name = get_technique_details(tid)
-        # Thay thế hoặc bổ sung tên chuẩn vào kết quả
-        final_output = final_output.replace(f"TID: {tid}", f"TID: {tid} - {real_name}")
-    
-    print("\n" + "="*50)
+
+        final_output = final_output.replace(
+            f"TID: {tid}",
+            f"TID: {tid} - {real_name}"
+        )
+
+    print("\n" + "=" * 50)
     print("FINAL MAPPED RESULT (VALIDATED)")
-    print("="*50)
+    print("=" * 50)
     print(final_output)
 
 if __name__ == "__main__":
